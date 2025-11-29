@@ -1,7 +1,11 @@
-import { formatGroup, formatOrder, formatLimit } from "./formatters.js";
-import { joinTypes, SQL_KEY_REGEX } from "./constants.js";
+import { joinTypes, postgresOnlyOperator, SQL_KEY_REGEX } from "./constants.js";
 import { QuerySecurityError } from "./error.js";
-import type { DBDriver, JoinType, QueryBuilder } from "../types.js";
+import type {
+  DBDriver,
+  JoinType,
+  QueryBuilder,
+  WhereOperator,
+} from "../types.js";
 import type { Sql } from "./prisma.js";
 
 export function sanitizeKey(key: string): string {
@@ -13,10 +17,21 @@ export function sanitizeKey(key: string): string {
 }
 
 export function validateQueryBuilder(condition: QueryBuilder) {
-  if (
-    condition.limit &&
-    (!Array.isArray(condition.limit) || condition.limit.some((n) => n <= 0))
-  ) {
+  const limit = condition.limit;
+
+  if (!limit) return;
+
+  if (Array.isArray(limit) && limit.length > 2) {
+    throw new QuerySecurityError(
+      "Limit must be an array of two numbers, e.g. [5, 10] or a single number"
+    );
+  }
+
+  const isValid =
+    (Array.isArray(limit) && limit.every((n) => n > 0)) ||
+    (!Array.isArray(limit) && limit > 0);
+
+  if (!isValid) {
     throw new QuerySecurityError("Limit must be positive numbers");
   }
 }
@@ -102,28 +117,32 @@ export function getUnsafeQuery(
   });
 
   // Add GROUP BY clause if present
-  if (options.groupBy?.length) {
-    const groupByClause = formatGroup(options.groupBy);
-    if (groupByClause) {
-      sqlString += ` ${groupByClause}`;
-    }
-  }
+  // if (options.groupBy?.length) {
+  //   const groupByClause = formatGroup(options.groupBy);
+  //   if (groupByClause) {
+  //     sqlString += ` ${groupByClause}`;
+  //   }
+  // }
 
   // Add ORDER BY clause if present
-  if (options.orderBy && Object.keys(options.orderBy).length > 0) {
-    const orderByClause = formatOrder(options.orderBy, options.driver);
-    if (orderByClause) {
-      sqlString += ` ${orderByClause}`;
-    }
-  }
+  // if (options.orderBy && Object.keys(options.orderBy).length > 0) {
+  //   const orderByClause = formatOrder(options.orderBy, options.driver);
+  //   if (orderByClause) {
+  //     sqlString += ` ${orderByClause}`;
+  //   }
+  // }
 
   // Add LIMIT/OFFSET clause if present
-  if (options.limit !== undefined) {
-    const limitClause = formatLimit(options.limit);
-    if (limitClause) {
-      sqlString += ` ${limitClause}`;
-    }
-  }
+  // if (options.limit !== undefined) {
+  //   const limitClause = formatLimit(options.limit);
+  //   if (limitClause) {
+  //     sqlString += ` ${limitClause}`;
+  //   }
+  // }
 
   return sqlString.trim();
+}
+
+export function isPostgresOperator(operator: WhereOperator) {
+  return postgresOnlyOperator.includes(operator as any);
 }

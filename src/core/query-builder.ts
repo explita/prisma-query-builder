@@ -25,9 +25,9 @@ import type {
 } from "../types.js";
 
 export function queryBuilder(condition: QueryBuilder): QueryBuilderResult {
-  try {
-    validateQueryBuilder(condition);
+  validateQueryBuilder(condition);
 
+  try {
     const {
       prisma,
       driver = "postgres",
@@ -50,7 +50,7 @@ export function queryBuilder(condition: QueryBuilder): QueryBuilderResult {
     // Store the db instance
     const dbInstance = prisma;
 
-    const whereClause = formatWhere(where);
+    const whereClause = formatWhere(where, driver);
     const joinClause = formatJoin(join);
 
     const dbTable = table ? sql` FROM ${raw(table)}` : sql``;
@@ -59,7 +59,7 @@ export function queryBuilder(condition: QueryBuilder): QueryBuilderResult {
           SELECT ${formatColumns(select)}
           ${dbTable}
           ${formatJoin(join)}
-          ${formatWhere(where)}
+          ${formatWhere(where, driver)}
           ${raw(formatGroup(groupBy))}
           ${raw(formatOrder(orderBy, driver))}
         `;
@@ -235,6 +235,6 @@ export function queryBuilder(condition: QueryBuilder): QueryBuilderResult {
       },
     };
   } catch (error: any) {
-    throw new QueryBuildError(`Query build failed: ${error.message}`);
+    throw new QueryBuildError(error.message);
   }
 }

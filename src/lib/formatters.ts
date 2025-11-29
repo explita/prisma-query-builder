@@ -7,10 +7,11 @@ import type {
   Join,
   Order,
   QueryBuilder,
+  DBDriver,
 } from "../types.js";
 import { QueryBuildError } from "./error.js";
 import { join, raw, sql, Sql } from "./prisma.js";
-import { sanitizeKey } from "./utils.js";
+import { isPostgresOperator, sanitizeKey } from "./utils.js";
 
 function isWhereCondition(value: WhereField): value is WhereCondition {
   return (
@@ -21,33 +22,58 @@ function isWhereCondition(value: WhereField): value is WhereCondition {
   );
 }
 
-function parseWhereCondition(key: string, condition: WhereCondition): Sql {
+function parseWhereCondition(
+  key: string,
+  condition: WhereCondition,
+  driver?: DBDriver
+): Sql {
   const sanitizedKey = sanitizeKey(key);
 
   // Handle direct value (shorthand for eq)
   if ("value" in condition && condition.value !== undefined) {
-    return formatOperatorCondition(sanitizedKey, "eq", condition.value);
+    return formatOperatorCondition(sanitizedKey, "eq", condition.value, driver);
   }
 
-  // Handle operators
-  for (const [operator, value] of Object.entries(condition)) {
-    if (value !== undefined && operator !== "value") {
-      return formatOperatorCondition(
+  // Collect all operator conditions
+  const conditions = Object.entries(condition)
+    .filter(([op, val]) => op !== "value" && val !== undefined)
+    .map(([operator, value]) =>
+      formatOperatorCondition(
         sanitizedKey,
         operator as WhereOperator,
-        value
-      );
-    }
+        //@ts-ignore
+        value,
+        driver
+      )
+    );
+
+  if (conditions.length === 0) {
+    throw new QueryBuildError(`No valid conditions found for key: ${key}`);
   }
 
-  throw new QueryBuildError(`Invalid condition for key: ${key}`);
+  // If there's only one condition, return it directly
+  if (conditions.length === 1) {
+    return conditions[0];
+  }
+
+  // If there are multiple conditions, combine them with AND
+  return sql`(${join(conditions, " AND ")})`;
 }
 
 function formatOperatorCondition(
   key: string,
   operator: WhereOperator,
-  value: WhereValue
+  value: WhereValue,
+  driver: DBDriver = "postgres"
 ): Sql {
+  // Check for PostgreSQL-only operators
+  //@ts-ignore
+  if (isPostgresOperator(operator) && driver !== "postgres") {
+    throw new QueryBuildError(
+      `Operator '${operator}' is only supported in PostgreSQL`
+    );
+  }
+
   switch (operator) {
     case "eq":
       return value == null
@@ -109,83 +135,172 @@ function formatOperatorCondition(
         `IS operator requires null or true for key: ${key}`
       );
 
+    case "startsWith":
+      return sql`${raw(key)} LIKE ${value + "%"}`;
+
+    case "endsWith":
+      return sql`${raw(key)} LIKE ${"%" + value}`;
+
+    case "contains":
+      return sql`${raw(key)} LIKE ${"%" + value + "%"}`;
+
+    case "notLike":
+      return sql`${raw(key)} NOT LIKE ${value}`;
+
+    case "iLike":
+      return sql`${raw(key)} ILIKE ${value}`;
+
+    case "regexp":
+      return sql`${raw(key)} ~ ${value}`;
+
+    case "notIn":
+      if (!Array.isArray(value)) {
+        throw new QueryBuildError(
+          `NOT IN operator requires an array for key: ${key}`
+        );
+      }
+      if (value.length === 0) return raw("1 = 1"); // Empty NOT IN clause = true
+      return sql`${raw(key)} NOT IN (${join(value)})`;
+
+    case "btw":
+      if (!Array.isArray(value) || value.length !== 2) {
+        throw new QueryBuildError(
+          `BETWEEN operator requires an array of two values for key: ${key}`
+        );
+      }
+      return sql`${raw(key)} BETWEEN ${value[0]} AND ${value[1]}`;
+
+    // PostgreSQL array operators
+    case "contains": // @> (contains array)
+      return sql`${raw(key)} @> ${value}::jsonb`;
+
+    case "containedBy": // <@ (contained by array)
+      return sql`${raw(key)} <@ ${value}::jsonb`;
+
+    case "overlap": // && (overlap/intersection)
+      return sql`${raw(key)} && ${value}::jsonb`;
+
+    case "any": // ANY (array) or IN
+      return sql`${raw(key)} = ANY(${value}::jsonb)`;
+
+    // JSON operators
+    case "jsonContains": // @> (JSON contains)
+      return sql`${raw(key)} @> ${value}::jsonb`;
+
+    case "jsonHasKey": // ? (has key)
+      return sql`${raw(key)} ? ${value}`;
+
+    case "jsonHasAnyKeys": // ?| (has any of the keys)
+      if (!Array.isArray(value)) {
+        throw new QueryBuildError(
+          `jsonHasAnyKeys operator requires an array of keys for key: ${key}`
+        );
+      }
+      return sql`${raw(key)} ?| ${value}`;
+
+    case "jsonHasAllKeys": // ?& (has all keys)
+      if (!Array.isArray(value)) {
+        throw new QueryBuildError(
+          `jsonHasAllKeys operator requires an array of keys for key: ${key}`
+        );
+      }
+      return sql`${raw(key)} ?& ${value}`;
+
     default:
       throw new QueryBuildError(`Unsupported operator: ${operator}`);
   }
 }
 
-function formatWhereField(key: string, field: WhereField): Sql {
+function formatWhereField(
+  key: string,
+  field: WhereField,
+  driver?: DBDriver
+): Sql {
   // Simple value (shorthand for equality)
   if (!isWhereCondition(field)) {
-    return formatOperatorCondition(key, "eq", field);
+    return formatOperatorCondition(key, "eq", field, driver);
   }
 
   // Complex condition with operators
-  return parseWhereCondition(key, field);
+  return parseWhereCondition(key, field, driver);
 }
 
-export function formatClauses(where: Where): Sql[] {
+export function formatClauses(where: Where, driver?: DBDriver): Sql[] {
   const clauses: Sql[] = [];
 
   Object.entries(where).forEach(([key, value]) => {
-    if (key === "AND" || key === "OR") return; // Skip logical operators here
+    if (value === undefined || value === null || key === "AND" || key === "OR")
+      return;
 
     if (Array.isArray(value)) {
       // Handle array of conditions (OR implicit)
-      const orClauses = value.map((item: WhereField) =>
-        formatWhereField(key, item)
-      );
-      clauses.push(sql`(${join(orClauses, " OR ")})`);
+      const orClauses = value
+        .filter((item) => item !== undefined && item !== null)
+        .map((item) => formatWhereField(key, item, driver));
+      if (orClauses.length > 0) {
+        clauses.push(sql`(${join(orClauses, " OR ")})`);
+      }
+    } else if (typeof value === "object" && !(value instanceof Date)) {
+      // Handle object conditions
+      clauses.push(formatWhereField(key, value, driver));
     } else {
-      //@ts-ignore
-      clauses.push(formatWhereField(key, value));
+      // Handle direct values
+      clauses.push(formatWhereField(key, value, driver));
     }
   });
 
   return clauses;
 }
 
-export function formatWhere(where?: Where): Sql {
+export function formatWhere(where?: Where, driver?: DBDriver): Sql {
   if (!where || Object.keys(where).length === 0) return sql``;
 
   const andClauses: Sql[] = [];
   const orGroups: Sql[] = [];
 
-  // Process AND conditions
-  if (where.AND) {
-    //@ts-ignore
-    where.AND.forEach((condition) => {
-      andClauses.push(...formatClauses(condition));
-    });
-  }
-
-  // Process OR conditions
-  if (where.OR) {
-    where.OR.forEach((condition) => {
-      const orClauses = formatClauses(condition);
-      orGroups.push(sql`(${join(orClauses, " AND ")})`);
-    });
-  }
-
-  // Process direct conditions
-  const directClauses = formatClauses(where);
+  // Process direct conditions (excluding OR/AND)
+  const { OR, ...directWhere } = where;
+  const directClauses = formatClauses(directWhere, driver);
   andClauses.push(...directClauses);
 
-  // Build final WHERE clause
-  const whereParts: Sql[] = [];
+  // Process OR conditions
+  if (OR && Array.isArray(OR)) {
+    OR.forEach((condition) => {
+      if (condition && typeof condition === "object") {
+        const orClauses = formatClauses(condition, driver);
+        if (orClauses.length > 0) {
+          orGroups.push(sql`${join(orClauses, " AND ")}`);
+        }
+      }
+    });
+  }
+
+  // Process AND conditions if needed
+  // if (AND && Array.isArray(AND)) {
+  //   AND.forEach((condition) => {
+  //     if (condition && typeof condition === "object") {
+  //       const andClausesGroup = formatClauses(condition, driver);
+  //       if (andClausesGroup.length > 0) {
+  //         andClauses.push(sql`(${join(andClausesGroup, " AND ")})`);
+  //       }
+  //     }
+  //   });
+  // }
+
+  // Combine all conditions
+  const allConditions: Sql[] = [];
 
   if (andClauses.length > 0) {
-    whereParts.push(join(andClauses, " AND "));
+    allConditions.push(join(andClauses, " AND "));
   }
 
   if (orGroups.length > 0) {
-    const combinedOr = join(orGroups, " OR ");
-    whereParts.push(
-      andClauses.length > 0 ? sql`OR (${combinedOr})` : combinedOr
-    );
+    allConditions.push(sql`(${join(orGroups, " OR ")})`);
   }
 
-  return whereParts.length > 0 ? sql`WHERE ${join(whereParts, " ")}` : sql``;
+  return allConditions.length > 0
+    ? sql`WHERE ${join(allConditions, " AND ")}`
+    : sql``;
 }
 
 export function formatColumns(columns?: string[]): Sql {
@@ -210,7 +325,17 @@ export function formatOrder(
 
     // dynamically quote keys based on the database type
     const quoteChar = driver === "mysql" ? "`" : '"';
-    return `${quoteChar}${column}${quoteChar} ${value}`;
+
+    let col = `${quoteChar}${column}${quoteChar}`;
+
+    if (column.includes(".")) {
+      col = column
+        .split(".")
+        .map((item) => `${quoteChar}${item}${quoteChar}`)
+        .join(".");
+    }
+
+    return `${col} ${value}`;
   });
 
   return ` ORDER BY ${orders.join(", ")}`;
@@ -245,6 +370,7 @@ export function formatJoin(params?: Join[]): Sql {
 
     const columnValue = (value: WhereValue): string => {
       if (value == null) return "IS NULL";
+      //@ts-ignore
       if (value instanceof Date) return `'${value.toISOString()}'`;
       if (typeof value === "string") {
         return value.includes(".") ? value : `'${value}'`;

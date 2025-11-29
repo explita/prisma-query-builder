@@ -12,6 +12,8 @@
     "database",
     "orm"
   ],
+  "license": "MIT",
+  "author": "Explita",
   "scripts": {
     "clean": "rimraf dist",
     "build": "npm run clean && tsc",

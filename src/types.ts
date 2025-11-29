@@ -1,10 +1,9 @@
-import { PrismaClient } from "@prisma/client/extension";
-import { joinTypes } from "./lib/constants.js";
+import { joinTypes, postgresOnlyOperator } from "./lib/constants.js";
 import type { Sql } from "./lib/prisma.js";
 
 export type DBDriver = "postgres" | "mysql" | "sqlite";
 
-export type WhereOperator =
+export type CommonWhereOperator =
   | "eq" // =
   | "neq" // !=
   | "gt" // >
@@ -12,33 +11,61 @@ export type WhereOperator =
   | "lt" // <
   | "lte" // <=
   | "like" // LIKE
+  | "notLike" // NOT LIKE
   | "in" // IN
-  | "is"; // IS NULL/NOT NULL
+  | "notIn" // NOT IN
+  | "is" // IS NULL/NOT NULL
+  | "btw" // BETWEEN
+  | "startsWith" // LIKE 'value%'
+  | "endsWith" // LIKE '%value'
+  | "contains" // LIKE '%value%'
+  | "regexp"; // REGEXP/RLIKE
 
-export type WhereValue =
-  | string
-  | number
-  | Date
-  | boolean
-  | null
-  | string[]
-  | number[];
+// PostgreSQL-specific operators
+export type PostgresWhereOperator = (typeof postgresOnlyOperator)[number];
+
+// Combined type
+export type WhereOperator = CommonWhereOperator | PostgresWhereOperator;
+
+export type WhereValue = string | number | boolean | null | undefined;
+export type WhereArrayValue = string[] | number[] | Date[];
+
+type SameTypeTuple<T> = [T, T];
 
 export type WhereCondition = {
-  [K in WhereOperator]?: WhereValue;
+  [K in WhereOperator]?: K extends "in" | "notIn"
+    ? WhereValue[]
+    : K extends "btw"
+    ? number extends WhereValue
+      ? SameTypeTuple<number> | SameTypeTuple<Date>
+      : never
+    : K extends
+        | "startsWith"
+        | "endsWith"
+        | "contains"
+        | "like"
+        | "notLike"
+        | "iLike"
+        | "regexp"
+    ? string
+    : K extends "contains" | "containedBy" | "overlap" | "any"
+    ? any[]
+    : K extends "jsonHasKey" | "jsonHasAnyKeys" | "jsonHasAllKeys"
+    ? string | string[]
+    : WhereValue;
 } & {
-  // Allow direct value (shorthand for eq)
   value?: WhereValue;
 };
 
 export type WhereField = WhereValue | WhereCondition;
 
-export type Where = {
-  AND?: Where;
-  OR?: Where[];
-} & {
-  [key: string]: WhereField | WhereField[];
-};
+export type Where =
+  | {
+      [key: string]: WhereField;
+    }
+  | {
+      OR: Where[];
+    };
 
 export type JoinType = (typeof joinTypes)[number];
 
