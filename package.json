@@ -1,6 +1,6 @@
 {
   "name": "@explita/prisma-query-builder",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Type-safe SQL query builder for Prisma with advanced filtering and joins",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
